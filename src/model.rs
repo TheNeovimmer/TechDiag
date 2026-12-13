@@ -100,28 +100,87 @@ pub fn health_score(findings: &[Finding]) -> i64 {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct DiskInfo {
     pub mount: String,
     pub total_mb: u64,
     pub free_mb: u64,
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct BatteryInfo {
     pub percent: Option<i64>,
     pub health_pct: Option<i64>,
+    pub cycle_count: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct ProblemDevice {
     pub name: String,
     pub class: String,
     pub problem: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct GpuInfo {
+    pub name: String,
+    /// "NVIDIA" | "AMD" | "Intel" | "Unknown"
+    pub vendor: String,
+    pub driver_version: Option<String>,
+    pub driver_age_years: Option<i64>,
+    pub generic_driver: bool,
+    pub status_ok: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct FanInfo {
+    pub name: String,
+    pub rpm: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct DisplayInfo {
+    pub name: String,
+    pub resolution: Option<String>,
+    pub refresh_hz: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct NetworkInfo {
+    pub name: String,
+    pub is_up: Option<bool>,
+    pub link_mbps: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ProcInfo {
+    pub pid: i64,
+    pub name: String,
+    pub cpu_pct: Option<f64>,
+    pub mem_mb: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct BenchmarkInfo {
+    pub cpu_ops_per_sec: Option<u64>,
+    pub ram_mb_per_sec: Option<u64>,
+    pub disk_read_mb_per_sec: Option<u64>,
+    pub disk_write_mb_per_sec: Option<u64>,
+}
+
 /// Raw facts gathered by the platform probe. Everything here is an OS fact;
 /// all interpretation lives in the pure detectors (detect.rs).
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct RawSystem {
     pub hostname: String,
     pub os_name: String,
@@ -148,13 +207,52 @@ pub struct RawSystem {
     pub defender_signature_age_days: Option<i64>,
     /// "PASSED" / "FAILED" / None when unknown.
     pub smart_health: Option<String>,
-    pub startup_top: Vec<String>,
+    pub startup_programs: Vec<String>,
+    pub boot_time_secs: Option<i64>,
+    pub crash_dumps_count: Option<i64>,
+    pub crash_dump_latest: Option<String>,
+    pub pending_reboot: Option<bool>,
+    pub max_temp_c: Option<i64>,
+    pub bios_age_years: Option<i64>,
+    // --- Deep diagnostics (v0.2) ---
+    pub gpus: Vec<GpuInfo>,
+    pub hang_events_30d: Option<i64>,
+    pub unexpected_shutdowns_30d: Option<i64>,
+    pub whea_errors_30d: Option<i64>,
+    pub gpu_tdr_count_30d: Option<i64>,
+    pub oom_kills_30d: Option<i64>,
+    pub ecc_errors: Option<i64>,
+    /// Last Windows Memory Diagnostic result detail, if readable.
+    pub memtest_detail: Option<String>,
+    pub fans: Vec<FanInfo>,
+    pub audio_devices: Vec<String>,
+    pub audio_known: bool,
+    pub mic_devices: Vec<String>,
+    pub mic_known: bool,
+    pub camera_devices: Vec<String>,
+    pub camera_known: bool,
+    pub displays: Vec<DisplayInfo>,
+    pub displays_known: bool,
+    pub network_adapters: Vec<NetworkInfo>,
+    pub network_known: bool,
+    pub top_processes: Vec<ProcInfo>,
+    pub benchmarks: BenchmarkInfo,
+    // --- Windows-first pack (v0.3) ---
+    pub windows_activated: Option<bool>,
+    pub system_manufacturer: Option<String>,
+    pub serial_number: Option<String>,
+    pub is_virtual: bool,
 }
 
 impl RawSystem {
     /// Stable machine identity for grouping history (no serial number is
     /// required, and none of this is ever sent to an online AI provider).
     pub fn identity_key(&self) -> String {
+        if let Some(serial) = &self.serial_number {
+            if !serial.trim().is_empty() {
+                return format!("SN:{serial}");
+            }
+        }
         format!(
             "{}|{}|{}",
             self.hostname,
@@ -192,7 +290,132 @@ pub const FIX_CATALOG: &[FixDef] = &[
         finding_codes: &["FAILED_SERVICE"],
         may_reboot: false,
     },
+    FixDef {
+        code: "UPDATE_SYSTEM",
+        risk: "L2",
+        finding_codes: &["UPDATES_PENDING"],
+        may_reboot: true,
+    },
+    FixDef {
+        code: "UPDATE_DRIVERS",
+        risk: "L2",
+        finding_codes: &[
+            "DEVICE_PROBLEM",
+            "DRIVER_NO_MODULE",
+            "GPU_DRIVER_GENERIC",
+            "GPU_DRIVER_OLD",
+            "UPDATES_PENDING",
+        ],
+        may_reboot: true,
+    },
+    FixDef {
+        code: "SFC_REPAIR",
+        risk: "L2",
+        finding_codes: &["SYSTEM_ERRORS_MANY"],
+        may_reboot: true,
+    },
+    FixDef {
+        code: "DISM_REPAIR",
+        risk: "L2",
+        finding_codes: &["SYSTEM_ERRORS_MANY"],
+        may_reboot: false,
+    },
+    FixDef {
+        code: "DEFENDER_SCAN",
+        risk: "L2",
+        finding_codes: &["DEFENDER_DISABLED", "DEFENDER_STALE"],
+        may_reboot: false,
+    },
+    FixDef {
+        code: "NETWORK_RESET",
+        risk: "L1",
+        finding_codes: &[],
+        may_reboot: true,
+    },
+    FixDef {
+        code: "VACUUM_JOURNAL",
+        risk: "L1",
+        finding_codes: &[
+            "DISK_HIGH_USAGE",
+            "DISK_CRITICAL_USAGE",
+            "SYSTEM_ERRORS_MANY",
+        ],
+        may_reboot: false,
+    },
+    FixDef {
+        code: "REBOOT_SYSTEM",
+        risk: "L2",
+        finding_codes: &["REBOOT_PENDING", "LONG_UPTIME"],
+        may_reboot: true,
+    },
+    FixDef {
+        code: "SCHEDULE_MEMTEST",
+        risk: "L2",
+        finding_codes: &["RAM_ERRORS_FOUND"],
+        may_reboot: true,
+    },
+    FixDef {
+        code: "CHECK_DISK",
+        risk: "L2",
+        finding_codes: &[
+            "DISK_HIGH_USAGE",
+            "DISK_CRITICAL_USAGE",
+            "SYSTEM_ERRORS_MANY",
+        ],
+        may_reboot: false,
+    },
+    FixDef {
+        code: "TERMINATE_HOG_PROCESS",
+        risk: "L2",
+        finding_codes: &["TOP_PROCESS_HOG"],
+        may_reboot: false,
+    },
+    FixDef {
+        code: "CLEAR_PKG_CACHE",
+        risk: "L1",
+        finding_codes: &["DISK_HIGH_USAGE", "DISK_CRITICAL_USAGE"],
+        may_reboot: false,
+    },
+    FixDef {
+        code: "EXPORT_DRIVERS",
+        risk: "L1",
+        finding_codes: &["DEVICE_PROBLEM", "GPU_DRIVER_GENERIC", "GPU_DRIVER_OLD"],
+        may_reboot: false,
+    },
 ];
+
+/// SAV job metadata attached to a scan run (stored locally in SQLite).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct JobInfo {
+    pub customer: Option<String>,
+    pub ticket: Option<String>,
+    pub technician: Option<String>,
+    pub serial: Option<String>,
+    pub notes: Option<String>,
+}
+
+impl JobInfo {
+    fn clean(v: &Option<String>) -> Option<String> {
+        v.as_ref().and_then(|s| {
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        })
+    }
+    pub fn cleaned(&self) -> JobInfo {
+        JobInfo {
+            customer: Self::clean(&self.customer),
+            ticket: Self::clean(&self.ticket),
+            technician: Self::clean(&self.technician),
+            serial: Self::clean(&self.serial),
+            notes: Self::clean(&self.notes),
+        }
+    }
+}
 
 pub fn fix_def(code: &str) -> Option<&'static FixDef> {
     FIX_CATALOG.iter().find(|f| f.code == code)
@@ -226,6 +449,14 @@ pub struct ActionRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HwTestRecord {
+    pub ts: String,
+    pub test_code: String,
+    pub result: String, // pass | fail | unknown
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RunDetail {
     pub id: i64,
     pub ts: String,
@@ -235,6 +466,10 @@ pub struct RunDetail {
     pub findings: Vec<Finding>,
     pub ai: Option<AiExplanation>,
     pub actions: Vec<ActionRecord>,
+    #[serde(default)]
+    pub hardware_tests: Vec<HwTestRecord>,
+    #[serde(default)]
+    pub job: JobInfo,
 }
 
 #[cfg(test)]

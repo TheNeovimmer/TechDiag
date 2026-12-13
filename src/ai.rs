@@ -1,8 +1,7 @@
 //! AI explanation providers, chosen by the user in config.toml:
 //! - "openrouter": online, OpenAI-compatible HTTP API (key from env only)
-//! - "ollama": local Ollama — selectable now, implementation enabled in a
-//!   later phase; falls back to templates with a clear note
 //! - "template": built-in offline explanation from finding codes (always works)
+//! (Ollama was removed from the roadmap by project decision.)
 //!
 //! Safety rules: only sanitized finding codes/severities/params are sent
 //! online (serials, hostnames, usernames and paths are stripped). The AI
@@ -33,12 +32,6 @@ pub fn explain(
             model_used: "builtin".to_string(),
             fallback_reason: None,
         },
-        "ollama" => fallback(
-            locale,
-            findings,
-            health,
-            "Ollama local provider is not enabled in this build yet (use template or openrouter)",
-        ),
         "openrouter" => match explain_openrouter(model, locale, findings, health) {
             Ok(text) => AiOutcome {
                 text,

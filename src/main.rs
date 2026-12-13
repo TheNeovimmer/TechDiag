@@ -1,21 +1,12 @@
 //! TechDiag CLI — portable SAV diagnostic tool.
 //! Windows first; Linux probing included. English is the default language,
 //! French is switchable (--lang fr, config, or GUI later). AI provider is
-//! chosen by the user in config.toml (openrouter now, ollama later,
+//! chosen by the user in config.toml (openrouter online or offline template,
 //! template = offline). The AI explains; coded checks detect and fix.
-mod ai;
-mod config;
-mod db;
-mod detect;
-mod fixes;
-mod i18n;
-mod model;
-mod probe;
-mod report;
-
-use model::{AiExplanation, Finding};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use techdiag::model::{AiExplanation, Finding, JobInfo};
+use techdiag::{ai, config, db, detect, fixes, guide, i18n, model, probe, report, scan, ui};
 
 #[derive(Default, Debug)]
 struct Opts {
@@ -24,11 +15,29 @@ struct Opts {
     model: Option<String>,
     service: Option<String>,
     home: Option<PathBuf>,
+    customer: Option<String>,
+    ticket: Option<String>,
+    tech: Option<String>,
+    serial: Option<String>,
+    notes: Option<String>,
     quick: bool,
     no_ai: bool,
     yes: bool,
     json: bool,
+    rescan: bool,
+    client: bool,
     positionals: Vec<String>,
+}
+
+fn job_from_opts(opts: &Opts) -> JobInfo {
+    JobInfo {
+        customer: opts.customer.clone(),
+        ticket: opts.ticket.clone(),
+        technician: opts.tech.clone(),
+        serial: opts.serial.clone(),
+        notes: opts.notes.clone(),
+    }
+    .cleaned()
 }
 
 fn parse_args() -> Opts {
@@ -48,7 +57,27 @@ fn parse_args() -> Opts {
             }
             None
         };
-        if let Some(v) = a.strip_prefix("--lang=") {
+        if let Some(v) = a.strip_prefix("--customer=") {
+            o.customer = Some(v.to_string());
+        } else if a == "--customer" {
+            o.customer = take_value("customer", None, &mut i);
+        } else if let Some(v) = a.strip_prefix("--ticket=") {
+            o.ticket = Some(v.to_string());
+        } else if a == "--ticket" {
+            o.ticket = take_value("ticket", None, &mut i);
+        } else if let Some(v) = a.strip_prefix("--tech=") {
+            o.tech = Some(v.to_string());
+        } else if a == "--tech" {
+            o.tech = take_value("tech", None, &mut i);
+        } else if let Some(v) = a.strip_prefix("--serial=") {
+            o.serial = Some(v.to_string());
+        } else if a == "--serial" {
+            o.serial = take_value("serial", None, &mut i);
+        } else if let Some(v) = a.strip_prefix("--notes=") {
+            o.notes = Some(v.to_string());
+        } else if a == "--notes" {
+            o.notes = take_value("notes", None, &mut i);
+        } else if let Some(v) = a.strip_prefix("--lang=") {
             o.lang = Some(v.to_string());
         } else if a == "--lang" {
             o.lang = take_value("lang", None, &mut i);
@@ -76,6 +105,8 @@ fn parse_args() -> Opts {
                 "--no-ai" => o.no_ai = true,
                 "--yes" | "-y" => o.yes = true,
                 "--json" => o.json = true,
+                "--rescan" => o.rescan = true,
+                "--client" => o.client = true,
                 "-" | "--" => {}
                 _ if a.starts_with('-') => { /* ignore unknown flags */ }
                 _ => o.positionals.push(a.clone()),
@@ -146,6 +177,24 @@ fn run() -> u8 {
         "report" => cmd_report(&base, &locale, &opts),
         "fixes" => cmd_fixes(&base, &locale),
         "fix" => cmd_fix(&base, &cfg, &locale, &opts),
+        "guide" => cmd_guide(&base, &locale, &opts),
+        "test" => cmd_test(&base, &locale, &opts),
+        "backup" => cmd_backup(&base, &locale),
+        "ui" => {
+            use std::io::IsTerminal;
+            if !std::io::stdin().is_terminal() {
+                println!("{}", i18n::tr(&locale, "ui.need_tty", &[]));
+                1
+            } else {
+                match ui::run(&base, &locale) {
+                    Ok(()) => 0,
+                    Err(e) => {
+                        eprintln!("{e}");
+                        1
+                    }
+                }
+            }
+        }
         "config" => {
             println!(
                 "{}",
@@ -173,6 +222,49 @@ fn open_db(base: &std::path::Path) -> Result<db::Db, String> {
     db::Db::open(base)
 }
 
+fn cmd_backup(base: &std::path::Path, locale: &str) -> u8 {
+    let db = match open_db(base) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    let stamp = db::utc_now_iso().replace(':', "-");
+    let dest_dir = base
+        .join("backups")
+        .join(format!("techdiag-backup-{stamp}"));
+    let dest_db = dest_dir.join("diagnose.db");
+    if let Err(e) = db.backup_to(&dest_db) {
+        eprintln!("{e}");
+        return 1;
+    }
+    // Copy reports and config (config never contains secrets).
+    let reports_src = base.join("reports");
+    if reports_src.is_dir() {
+        let reports_dst = dest_dir.join("reports");
+        let _ = std::fs::create_dir_all(&reports_dst);
+        if let Ok(rd) = std::fs::read_dir(&reports_src) {
+            for e in rd.flatten() {
+                let _ = std::fs::copy(e.path(), reports_dst.join(e.file_name()));
+            }
+        }
+    }
+    let cfg_path = config::config_path(base);
+    if cfg_path.is_file() {
+        let _ = std::fs::copy(&cfg_path, dest_dir.join("config.toml"));
+    }
+    println!(
+        "{}",
+        i18n::tr(
+            locale,
+            "backup.done",
+            &[("path", &dest_dir.display().to_string())]
+        )
+    );
+    0
+}
+
 fn cmd_scan(base: &std::path::Path, cfg: &config::Config, locale: &str, opts: &Opts) -> u8 {
     let db = match open_db(base) {
         Ok(d) => d,
@@ -185,11 +277,59 @@ fn cmd_scan(base: &std::path::Path, cfg: &config::Config, locale: &str, opts: &O
         println!("{}", i18n::tr(locale, "scan.quick", &[]));
     }
     println!("{}", i18n::tr(locale, "scan.running", &[]));
-    let raw = probe::collect(opts.quick);
-    let findings = detect::detect(&raw);
+    let mut raw = probe::collect(opts.quick);
+    let job = job_from_opts(opts);
+    if job.serial.is_some() {
+        raw.serial_number = job.serial.clone();
+    }
+    let mut findings = detect::detect(&raw);
+    // Benchmark regression vs this machine's previous scan (same identity).
+    if let Ok(Some(prev_id)) = db.latest_id() {
+        if let Ok(Some(prev)) = db.load_run(prev_id) {
+            if prev.raw.identity_key() == raw.identity_key() {
+                let metrics: [(&str, Option<u64>, Option<u64>); 4] = [
+                    (
+                        "CPU",
+                        prev.raw.benchmarks.cpu_ops_per_sec,
+                        raw.benchmarks.cpu_ops_per_sec,
+                    ),
+                    (
+                        "RAM",
+                        prev.raw.benchmarks.ram_mb_per_sec,
+                        raw.benchmarks.ram_mb_per_sec,
+                    ),
+                    (
+                        "Disk read",
+                        prev.raw.benchmarks.disk_read_mb_per_sec,
+                        raw.benchmarks.disk_read_mb_per_sec,
+                    ),
+                    (
+                        "Disk write",
+                        prev.raw.benchmarks.disk_write_mb_per_sec,
+                        raw.benchmarks.disk_write_mb_per_sec,
+                    ),
+                ];
+                for (metric, before, after) in metrics {
+                    if let (Some(b), Some(a)) = (before, after) {
+                        if b > 0 && a < b * 3 / 5 {
+                            findings.push(Finding::new(
+                                "PERF_REGRESSION",
+                                model::Severity::Medium,
+                                vec![
+                                    ("metric".into(), metric.into()),
+                                    ("before".into(), b.to_string()),
+                                    ("after".into(), a.to_string()),
+                                ],
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
     let health = model::health_score(&findings);
     let ts = db::utc_now_iso();
-    let run_id = match db.save_run(&raw, &findings, health, locale, &ts) {
+    let run_id = match db.save_run(&raw, &findings, health, locale, &ts, &job) {
         Ok(id) => id,
         Err(e) => {
             eprintln!("{e}");
@@ -358,8 +498,18 @@ fn cmd_report(base: &std::path::Path, locale: &str, opts: &Opts) -> u8 {
     } else {
         let reports_dir = base.join("reports");
         let _ = std::fs::create_dir_all(&reports_dir);
-        let path = reports_dir.join(format!("run{id}-{locale}.html"));
-        if std::fs::write(&path, report::html_report(&detail, locale)).is_err() {
+        let (path, html) = if opts.client {
+            (
+                reports_dir.join(format!("client-run{id}-{locale}.html")),
+                report::client_html_report(&detail, locale),
+            )
+        } else {
+            (
+                reports_dir.join(format!("run{id}-{locale}.html")),
+                report::html_report(&detail, locale),
+            )
+        };
+        if std::fs::write(&path, html).is_err() {
             return 1;
         }
         println!(
@@ -413,7 +563,290 @@ fn cmd_fixes(base: &std::path::Path, locale: &str) -> u8 {
     0
 }
 
-fn cmd_fix(base: &std::path::Path, _cfg: &config::Config, locale: &str, opts: &Opts) -> u8 {
+fn cmd_guide(base: &std::path::Path, locale: &str, opts: &Opts) -> u8 {
+    let db = match open_db(base) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    let Some(latest) = db.latest_id().ok().flatten() else {
+        println!("{}", i18n::tr(locale, "guide.cmd_none", &[]));
+        return 1;
+    };
+    let detail = match db.load_run(latest) {
+        Ok(Some(d)) => d,
+        _ => {
+            println!("{}", i18n::tr(locale, "guide.cmd_none", &[]));
+            return 1;
+        }
+    };
+    if let Some(code) = opts.positionals.get(1).filter(|c| c.as_str() != "latest") {
+        let finding = detail
+            .findings
+            .iter()
+            .find(|f| &f.code == code)
+            .cloned()
+            .unwrap_or_else(|| Finding::new(code, model::Severity::Info, vec![]));
+        let g = guide::guide_for(&finding, locale);
+        println!("{}", guide::render_text(&g, locale));
+        return 0;
+    }
+    let guides = guide::guides_for_run(&detail, locale);
+    if guides.is_empty() {
+        println!("{}", i18n::tr(locale, "guide.cmd_none", &[]));
+        println!("{}", i18n::tr(locale, "guide.known_codes", &[]));
+        return 0;
+    }
+    for g in &guides {
+        println!("{}", guide::render_text(g, locale));
+    }
+    0
+}
+
+fn auto_hw_tests(raw: &model::RawSystem) -> Vec<(String, String, String)> {
+    let mut out: Vec<(String, String, String)> = Vec::new();
+    // Disk space: worst used percentage wins.
+    if raw.disks.is_empty() {
+        out.push(("DISK_SPACE".into(), "unknown".into(), "-".into()));
+    } else {
+        let mut worst: Option<(u64, String)> = None;
+        for d in &raw.disks {
+            if d.total_mb == 0 {
+                continue;
+            }
+            let used = (d.total_mb - d.free_mb.min(d.total_mb)) * 100 / d.total_mb;
+            if worst.as_ref().map_or(true, |(w, _)| used > *w) {
+                worst = Some((used, d.mount.clone()));
+            }
+        }
+        match worst {
+            Some((pct, mount)) => out.push((
+                "DISK_SPACE".into(),
+                if pct >= 95 { "fail" } else { "pass" }.into(),
+                format!("{mount} {pct}%"),
+            )),
+            None => out.push(("DISK_SPACE".into(), "unknown".into(), "-".into())),
+        }
+    }
+    // Battery.
+    match &raw.battery {
+        None => out.push(("BATTERY".into(), "unknown".into(), "-".into())),
+        Some(b) => out.push((
+            "BATTERY".into(),
+            match b.health_pct {
+                Some(h) if h >= 80 => "pass",
+                Some(_) => "fail",
+                None => "unknown",
+            }
+            .into(),
+            match b.health_pct {
+                Some(h) => format!("{h}%"),
+                None => match b.percent {
+                    Some(p) => format!("{p}% charge"),
+                    None => "-".into(),
+                },
+            },
+        )),
+    }
+    // SMART.
+    out.push((
+        "SMART".into(),
+        match raw.smart_health.as_deref() {
+            Some(s) if s.eq_ignore_ascii_case("PASSED") || s.eq_ignore_ascii_case("HEALTHY") => {
+                "pass"
+            }
+            Some(_) => "fail",
+            None => "unknown",
+        }
+        .into(),
+        raw.smart_health.clone().unwrap_or_else(|| "-".into()),
+    ));
+    // RAM presence.
+    out.push((
+        "RAM".into(),
+        match raw.total_ram_mb {
+            Some(mb) if mb >= 2048 => "pass",
+            Some(_) => "fail",
+            None => "unknown",
+        }
+        .into(),
+        raw.total_ram_mb
+            .map(|mb| format!("{mb} MB"))
+            .unwrap_or_else(|| "-".into()),
+    ));
+    // GPU presence (enumeration result).
+    out.push((
+        "GPU".into(),
+        if raw.gpus.is_empty() {
+            "unknown"
+        } else {
+            "pass"
+        }
+        .into(),
+        if raw.gpus.is_empty() {
+            "-".into()
+        } else {
+            raw.gpus
+                .iter()
+                .map(|g| format!("{} ({})", g.name, g.vendor))
+                .collect::<Vec<_>>()
+                .join("; ")
+        },
+    ));
+    // Audio output presence.
+    out.push((
+        "AUDIO".into(),
+        match raw.audio_known {
+            true if raw.audio_devices.is_empty() => "fail",
+            true => "pass",
+            false => "unknown",
+        }
+        .into(),
+        if raw.audio_devices.is_empty() {
+            "-".into()
+        } else {
+            raw.audio_devices.join(", ")
+        },
+    ));
+    // Camera presence (unknown when none: desktops legitimately have none).
+    out.push((
+        "WEBCAM".into(),
+        if raw.camera_devices.is_empty() {
+            "unknown"
+        } else {
+            "pass"
+        }
+        .into(),
+        if raw.camera_devices.is_empty() {
+            "-".into()
+        } else {
+            raw.camera_devices.join(", ")
+        },
+    ));
+    out
+}
+
+fn beep_once() {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", "[console]::beep(880,300)"])
+            .output();
+    }
+    #[cfg(not(windows))]
+    {
+        use std::io::Write;
+        print!("\u{7}");
+        let _ = std::io::stdout().flush();
+    }
+}
+
+fn cmd_test(base: &std::path::Path, locale: &str, opts: &Opts) -> u8 {
+    let db = match open_db(base) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    let Some(latest) = db.latest_id().ok().flatten() else {
+        println!("{}", i18n::tr(locale, "fix.no_run", &[]));
+        return 1;
+    };
+    let detail = match db.load_run(latest) {
+        Ok(Some(d)) => d,
+        _ => {
+            println!("{}", i18n::tr(locale, "fix.no_run", &[]));
+            return 1;
+        }
+    };
+
+    let record = |db: &db::Db, code: &str, result: &str, det: &str| {
+        let _ = db.record_hw_test(detail.id, code, result, det);
+        let name = i18n::tr(locale, &format!("hwtest.{code}.name"), &[]);
+        let result_text = i18n::tr(locale, &format!("test.result_{result}"), &[]);
+        println!(
+            "{}",
+            i18n::tr(
+                locale,
+                "test.recorded",
+                &[("name", &name), ("result", &result_text), ("detail", det),]
+            )
+        );
+    };
+
+    for (code, result, det) in auto_hw_tests(&detail.raw) {
+        record(&db, &code, &result, &det);
+    }
+
+    if opts.quick {
+        return 0;
+    }
+    use std::io::IsTerminal;
+    if !std::io::stdin().is_terminal() {
+        println!("{}", i18n::tr(locale, "test.need_tty", &[]));
+        return 0;
+    }
+    // Screen color-cycle test: each color block is shown with ANSI codes.
+    {
+        println!("{}", i18n::tr(locale, "test.prompt_screen", &[]));
+        let colors: [(&str, u8); 8] = [
+            ("black", 40),
+            ("red", 41),
+            ("green", 42),
+            ("blue", 44),
+            ("yellow", 43),
+            ("magenta", 45),
+            ("cyan", 46),
+            ("white", 47),
+        ];
+        let mut failed: Vec<&str> = Vec::new();
+        for (cname, bg) in colors {
+            println!(
+                "\u{1b}[{bg}m        \u{1b}[0m {}",
+                i18n::tr(locale, &format!("test.color_{cname}"), &[])
+            );
+            let q = i18n::tr(locale, "test.ask_ok", &[]);
+            if !config::confirm_prompt(&q) {
+                failed.push(cname);
+            }
+        }
+        let detail = if failed.is_empty() {
+            "8/8".to_string()
+        } else {
+            failed.join(",")
+        };
+        record(
+            &db,
+            "SCREEN",
+            if failed.is_empty() { "pass" } else { "fail" },
+            &detail,
+        );
+    }
+    let prompts: [(&str, &str); 7] = [
+        ("KEYBOARD", "test.prompt_keyboard"),
+        ("AUDIO", "test.prompt_audio"),
+        ("FAN", "test.prompt_fan"),
+        ("MIC", "test.prompt_mic"),
+        ("GPU", "test.prompt_gpu"),
+        ("USB", "test.prompt_usb"),
+        ("WEBCAM", "test.prompt_webcam"),
+    ];
+    for (code, prompt_key) in prompts {
+        println!("{}", i18n::tr(locale, prompt_key, &[]));
+        if code == "AUDIO" {
+            beep_once();
+        }
+        let q = i18n::tr(locale, "test.ask_ok", &[]);
+        let ok = config::confirm_prompt(&q);
+        record(&db, code, if ok { "pass" } else { "fail" }, "-");
+    }
+    0
+}
+
+fn cmd_fix(base: &std::path::Path, cfg: &config::Config, locale: &str, opts: &Opts) -> u8 {
     let Some(code) = opts.positionals.get(1) else {
         print_help(locale);
         return 2;
@@ -462,7 +895,7 @@ fn cmd_fix(base: &std::path::Path, _cfg: &config::Config, locale: &str, opts: &O
             vec![("service".into(), svc.clone())],
         ));
     }
-    let outcome = fixes::apply(code, &findings);
+    let outcome = fixes::apply(code, &findings, base);
     let p: Vec<(&str, &str)> = outcome
         .detail_params
         .iter()
@@ -497,9 +930,83 @@ fn cmd_fix(base: &std::path::Path, _cfg: &config::Config, locale: &str, opts: &O
         if outcome.success { "success" } else { "failed" },
         &detail_text,
     );
-    if outcome.success {
-        0
-    } else {
-        1
+    if !outcome.success {
+        return 1;
     }
+    if opts.rescan {
+        println!("{}", i18n::tr(locale, "fix.rescan_title", &[]));
+        let req = scan::ScanRequest {
+            quick: opts.quick,
+            no_ai: opts.no_ai,
+            provider: cfg.ai.provider.clone(),
+            model: cfg.ai.model.clone(),
+            locale: locale.to_string(),
+            job: detail.job.clone(),
+        };
+        match scan::perform_scan(base, &req) {
+            Ok(rescanned) => {
+                let before_codes: Vec<String> =
+                    detail.findings.iter().map(|f| f.code.clone()).collect();
+                let after_codes: Vec<String> = rescanned
+                    .detail
+                    .findings
+                    .iter()
+                    .map(|f| f.code.clone())
+                    .collect();
+                let resolved: Vec<String> = before_codes
+                    .iter()
+                    .filter(|c| !after_codes.contains(c))
+                    .cloned()
+                    .collect();
+                let remaining: Vec<String> = before_codes
+                    .iter()
+                    .filter(|c| after_codes.contains(c))
+                    .cloned()
+                    .collect();
+                let none = i18n::tr(locale, "common.none", &[]);
+                let resolved_text = if resolved.is_empty() {
+                    none.clone()
+                } else {
+                    resolved.join(", ")
+                };
+                let remaining_text = if remaining.is_empty() {
+                    none.clone()
+                } else {
+                    remaining.join(", ")
+                };
+                println!(
+                    "{}",
+                    i18n::tr(
+                        locale,
+                        "fix.rescan_line",
+                        &[
+                            ("before", &detail.health_score.to_string()),
+                            ("after", &rescanned.detail.health_score.to_string()),
+                        ]
+                    )
+                );
+                println!(
+                    "{}",
+                    i18n::tr(
+                        locale,
+                        "fix.rescan_resolved",
+                        &[("codes", resolved_text.as_str())]
+                    )
+                );
+                println!(
+                    "{}",
+                    i18n::tr(
+                        locale,
+                        "fix.rescan_remaining",
+                        &[("codes", remaining_text.as_str())]
+                    )
+                );
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                return 1;
+            }
+        }
+    }
+    0
 }

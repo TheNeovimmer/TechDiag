@@ -104,6 +104,105 @@ fn fixes_catalog_and_confirmation_guard() {
 }
 
 #[test]
+fn guide_test_and_ui_guards() {
+    let h = home("guide");
+    let (ok, out) = run(&h, &["scan", "--quick", "--no-ai", "--lang", "en"]);
+    assert!(ok, "{out}");
+
+    // Guide for a specific (possibly synthetic) code always renders safety steps.
+    let (ok, out) = run(&h, &["guide", "SMART_UNHEALTHY", "--lang", "en"]);
+    assert!(ok, "{out}");
+    assert!(out.contains("Safety first"), "{out}");
+    assert!(out.contains("Power off"), "{out}");
+    assert!(out.contains("Back up"), "{out}");
+    let (ok, out) = run(&h, &["guide", "BATTERY_SEVERE_WEAR", "--lang", "fr"]);
+    assert!(ok, "{out}");
+    assert!(out.contains("Éteignez"), "{out}");
+
+    // Hardware auto-tests record results without a TTY.
+    let (ok, out) = run(&h, &["test", "--quick", "--lang", "en"]);
+    assert!(ok, "{out}");
+    assert!(out.contains("Recorded"), "{out}");
+    // The report now carries the hardware-test section.
+    let (ok, out) = run(&h, &["report", "latest", "--lang", "en"]);
+    assert!(ok, "{out}");
+    let (ok, out) = run(&h, &["scan", "--quick", "--no-ai", "--lang", "en"]);
+    assert!(ok, "{out}");
+
+    // UI refuses to start without a terminal (no hang in CI).
+    let (ok, out) = run(&h, &["ui"]);
+    assert!(!ok, "ui without tty must fail fast: {out}");
+    assert!(out.contains("terminal"), "{out}");
+    let _ = std::fs::remove_dir_all(&h);
+}
+
+#[test]
+fn job_backup_client_and_rescan() {
+    let h = home("job");
+    let (ok, out) = run(
+        &h,
+        &[
+            "scan",
+            "--quick",
+            "--no-ai",
+            "--customer",
+            "Mme Test",
+            "--ticket",
+            "SAV-1",
+            "--serial",
+            "SN-TEST-1",
+        ],
+    );
+    assert!(ok, "{out}");
+
+    // Backup creates a snapshot DB + copied reports.
+    let (ok, out) = run(&h, &["backup"]);
+    assert!(ok, "{out}");
+    let backups: Vec<PathBuf> = std::fs::read_dir(h.join("backups"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    assert_eq!(backups.len(), 1, "one backup folder expected");
+    assert!(backups[0].join("diagnose.db").is_file());
+
+    // Client report hides internal codes.
+    let (ok, out) = run(&h, &["report", "latest", "--client", "--lang", "en"]);
+    assert!(ok, "{out}");
+    let path = out
+        .lines()
+        .filter_map(|l| l.rsplit(": ").next())
+        .find(|p| p.ends_with(".html"))
+        .expect("client report path")
+        .trim()
+        .to_string();
+    let html = std::fs::read_to_string(&path).unwrap();
+    assert!(html.contains("Diagnostic summary"), "{html}");
+    assert!(
+        html.contains("Mme Test"),
+        "customer must be on client report"
+    );
+    assert!(!html.contains("BATTERY_LOW_HEALTH"));
+
+    // Fix with automatic re-scan compares health and codes.
+    let (ok, out) = run(
+        &h,
+        &[
+            "fix",
+            "CLEAR_TEMP",
+            "--yes",
+            "--rescan",
+            "--quick",
+            "--no-ai",
+        ],
+    );
+    assert!(ok, "{out}");
+    assert!(out.contains("Re-scan after fix"), "{out}");
+    assert!(out.contains("Health score:"), "{out}");
+    let _ = std::fs::remove_dir_all(&h);
+}
+
+#[test]
 fn config_never_contains_secrets() {
     let h = home("cfg");
     let (ok, out) = run(&h, &["config"]);

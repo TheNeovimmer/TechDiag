@@ -1,6 +1,8 @@
 //! SQLite history (bundled rusqlite, no system dependency).
 //! Findings are stored as codes+params; display language is applied later.
-use crate::model::{ActionRecord, AiExplanation, Finding, RawSystem, RunDetail, Severity};
+use crate::model::{
+    ActionRecord, AiExplanation, Finding, HwTestRecord, JobInfo, RawSystem, RunDetail, Severity,
+};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 
@@ -58,6 +60,7 @@ impl Db {
                hostname TEXT NOT NULL,
                machine_model TEXT,
                os_name TEXT NOT NULL,
+               serial_number TEXT,
                first_seen TEXT NOT NULL,
                last_seen TEXT NOT NULL
              );
@@ -67,7 +70,12 @@ impl Db {
                ts TEXT NOT NULL,
                locale TEXT NOT NULL,
                health_score INTEGER NOT NULL,
-               raw_json TEXT NOT NULL
+               raw_json TEXT NOT NULL,
+               customer TEXT,
+               ticket TEXT,
+               technician TEXT,
+               serial TEXT,
+               notes TEXT
              );
              CREATE TABLE IF NOT EXISTS findings(
                id INTEGER PRIMARY KEY,
@@ -93,10 +101,58 @@ impl Db {
                fix_code TEXT NOT NULL,
                status TEXT NOT NULL,
                detail TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS hardware_tests(
+               id INTEGER PRIMARY KEY,
+               run_id INTEGER NOT NULL REFERENCES runs(id),
+               ts TEXT NOT NULL,
+               test_code TEXT NOT NULL,
+               result TEXT NOT NULL,
+               detail TEXT NOT NULL
              );",
         )
         .map_err(|e| e.to_string())?;
+        // In-place migrations for databases created by older versions.
+        for (table, column) in [
+            ("machines", "serial_number"),
+            ("runs", "customer"),
+            ("runs", "ticket"),
+            ("runs", "technician"),
+            ("runs", "serial"),
+            ("runs", "notes"),
+        ] {
+            let exists = {
+                let mut stmt = conn
+                    .prepare(&format!("PRAGMA table_info({table})"))
+                    .map_err(|e| e.to_string())?;
+                let mut found = false;
+                let rows = stmt
+                    .query_map([], |r| r.get::<_, String>(1))
+                    .map_err(|e| e.to_string())?;
+                for r in rows {
+                    if r.map_err(|e| e.to_string())? == column {
+                        found = true;
+                    }
+                }
+                found
+            };
+            if !exists {
+                conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT"))
+                    .map_err(|e| e.to_string())?;
+            }
+        }
         Ok(Db { conn })
+    }
+
+    /// Consistent single-file snapshot via SQLite VACUUM INTO.
+    pub fn backup_to(&self, dest: &Path) -> Result<(), String> {
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let escaped = dest.to_string_lossy().replace('\'', "''");
+        self.conn
+            .execute_batch(&format!("VACUUM INTO '{escaped}'"))
+            .map_err(|e| e.to_string())
     }
 
     pub fn save_run(
@@ -106,14 +162,18 @@ impl Db {
         health: i64,
         locale: &str,
         ts: &str,
+        job: &JobInfo,
     ) -> Result<i64, String> {
+        let job = job.cleaned();
+        let serial = job.serial.clone().or_else(|| raw.serial_number.clone());
         let key = raw.identity_key();
         self.conn
             .execute(
-                "INSERT INTO machines(identity_key, hostname, machine_model, os_name, first_seen, last_seen)
-                 VALUES(?1,?2,?3,?4,?5,?5)
-                 ON CONFLICT(identity_key) DO UPDATE SET last_seen=?5, hostname=?2",
-                params![key, raw.hostname, raw.machine_model, raw.os_name, ts],
+                "INSERT INTO machines(identity_key, hostname, machine_model, os_name, serial_number, first_seen, last_seen)
+                 VALUES(?1,?2,?3,?4,?6,?5,?5)
+                 ON CONFLICT(identity_key) DO UPDATE SET last_seen=?5, hostname=?2,
+                   serial_number=COALESCE(?6, serial_number)",
+                params![key, raw.hostname, raw.machine_model, raw.os_name, ts, serial],
             )
             .map_err(|e| e.to_string())?;
         let machine_id: i64 = self
@@ -127,8 +187,20 @@ impl Db {
         let raw_json = serde_json::to_string(raw).map_err(|e| e.to_string())?;
         self.conn
             .execute(
-                "INSERT INTO runs(machine_id, ts, locale, health_score, raw_json) VALUES(?1,?2,?3,?4,?5)",
-                params![machine_id, ts, locale, health, raw_json],
+                "INSERT INTO runs(machine_id, ts, locale, health_score, raw_json, customer, ticket, technician, serial, notes)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                params![
+                    machine_id,
+                    ts,
+                    locale,
+                    health,
+                    raw_json,
+                    job.customer,
+                    job.ticket,
+                    job.technician,
+                    serial,
+                    job.notes
+                ],
             )
             .map_err(|e| e.to_string())?;
         let run_id = self.conn.last_insert_rowid();
@@ -165,6 +237,22 @@ impl Db {
             .execute(
                 "INSERT INTO actions(run_id, ts, fix_code, status, detail) VALUES(?1,?2,?3,?4,?5)",
                 params![run_id, utc_now_iso(), fix_code, status, detail],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn record_hw_test(
+        &self,
+        run_id: i64,
+        test_code: &str,
+        result: &str,
+        detail: &str,
+    ) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT INTO hardware_tests(run_id, ts, test_code, result, detail) VALUES(?1,?2,?3,?4,?5)",
+                params![run_id, utc_now_iso(), test_code, result, detail],
             )
             .map_err(|e| e.to_string())?;
         Ok(())
@@ -213,7 +301,7 @@ impl Db {
         let row = self
             .conn
             .query_row(
-                "SELECT id, ts, locale, health_score, raw_json FROM runs WHERE id=?1",
+                "SELECT id, ts, locale, health_score, raw_json, customer, ticket, technician, serial, notes FROM runs WHERE id=?1",
                 params![id],
                 |r| {
                     Ok::<_, rusqlite::Error>((
@@ -222,13 +310,37 @@ impl Db {
                         r.get::<_, String>(2)?,
                         r.get::<_, i64>(3)?,
                         r.get::<_, String>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                        r.get::<_, Option<String>>(6)?,
+                        r.get::<_, Option<String>>(7)?,
+                        r.get::<_, Option<String>>(8)?,
+                        r.get::<_, Option<String>>(9)?,
                     ))
                 },
             )
             .optional()
             .map_err(|e| e.to_string())?;
-        let Some((id, ts, locale, health_score, raw_json)) = row else {
+        let Some((
+            id,
+            ts,
+            locale,
+            health_score,
+            raw_json,
+            job_customer,
+            job_ticket,
+            job_technician,
+            job_serial,
+            job_notes,
+        )) = row
+        else {
             return Ok(None);
+        };
+        let job = JobInfo {
+            customer: job_customer,
+            ticket: job_ticket,
+            technician: job_technician,
+            serial: job_serial,
+            notes: job_notes,
         };
         let raw: RawSystem = serde_json::from_str(&raw_json).unwrap_or_default();
 
@@ -308,6 +420,29 @@ impl Db {
             }
         }
 
+        let mut hardware_tests = Vec::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT ts, test_code, result, detail FROM hardware_tests WHERE run_id=?1 ORDER BY id",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![id], |r| {
+                    Ok(HwTestRecord {
+                        ts: r.get(0)?,
+                        test_code: r.get(1)?,
+                        result: r.get(2)?,
+                        detail: r.get(3)?,
+                    })
+                })
+                .map_err(|e| e.to_string())?;
+            for r in rows {
+                hardware_tests.push(r.map_err(|e| e.to_string())?);
+            }
+        }
+
         Ok(Some(RunDetail {
             id,
             ts,
@@ -317,6 +452,8 @@ impl Db {
             findings,
             ai,
             actions,
+            hardware_tests,
+            job,
         }))
     }
 }
@@ -352,10 +489,20 @@ mod tests {
             Severity::Low,
             vec![("health".into(), "62".into())],
         )];
+        let job = JobInfo {
+            customer: Some("Mme Dupont".into()),
+            ticket: Some("SAV-2026-42".into()),
+            technician: Some("Yassine".into()),
+            serial: Some("SN123".into()),
+            notes: Some("battery check".into()),
+        };
         let id = db
-            .save_run(&raw, &findings, 98, "en", "2026-12-13T10:00:00Z")
+            .save_run(&raw, &findings, 98, "en", "2026-12-13T10:00:00Z", &job)
             .unwrap();
         let loaded = db.load_run(id).unwrap().unwrap();
+        assert_eq!(loaded.job.customer.as_deref(), Some("Mme Dupont"));
+        assert_eq!(loaded.job.ticket.as_deref(), Some("SAV-2026-42"));
+        assert_eq!(loaded.job.serial.as_deref(), Some("SN123"));
         assert_eq!(loaded.raw.hostname, "client-pc");
         assert_eq!(loaded.findings.len(), 1);
         // Same stored codes render in French without touching the DB row.
@@ -365,6 +512,48 @@ mod tests {
         );
         assert_eq!(db.latest_id().unwrap(), Some(id));
         assert_eq!(db.history(10).unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn old_schema_database_is_migrated() {
+        let dir = std::env::temp_dir().join(format!("techdiag-mig-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        // Pre-create the pre-job tables (no customer/ticket/... columns).
+        {
+            let conn = Connection::open(dir.join("data").join("diagnose.db")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE machines(id INTEGER PRIMARY KEY, identity_key TEXT NOT NULL UNIQUE,
+                   hostname TEXT NOT NULL, machine_model TEXT, os_name TEXT NOT NULL,
+                   first_seen TEXT NOT NULL, last_seen TEXT NOT NULL);
+                 CREATE TABLE runs(id INTEGER PRIMARY KEY,
+                   machine_id INTEGER NOT NULL REFERENCES machines(id), ts TEXT NOT NULL,
+                   locale TEXT NOT NULL, health_score INTEGER NOT NULL, raw_json TEXT NOT NULL);",
+            )
+            .unwrap();
+        }
+        let db = Db::open(&dir).unwrap();
+        let id = db
+            .save_run(
+                &sample_raw(),
+                &[],
+                100,
+                "en",
+                "2026-12-13T10:00:00Z",
+                &JobInfo::default(),
+            )
+            .unwrap();
+        let loaded = db.load_run(id).unwrap().unwrap();
+        assert_eq!(loaded.health_score, 100);
+        // Backup snapshot is a readable database with the same rows.
+        let dest = dir.join("backups").join("snap.db");
+        db.backup_to(&dest).unwrap();
+        let snap_conn = Connection::open(&dest).unwrap();
+        let n: i64 = snap_conn
+            .query_row("SELECT COUNT(*) FROM runs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

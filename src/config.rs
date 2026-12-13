@@ -76,6 +76,12 @@ pub fn base_dir(override_home: Option<&Path>) -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
+pub fn save(base: &Path, cfg: &Config) -> Result<(), String> {
+    std::fs::create_dir_all(base).map_err(|e| e.to_string())?;
+    let text = toml::to_string(cfg).map_err(|e| e.to_string())?;
+    std::fs::write(config_path(base), text).map_err(|e| e.to_string())
+}
+
 pub fn config_path(base: &Path) -> PathBuf {
     base.join("config.toml")
 }
@@ -104,8 +110,7 @@ pub fn load_or_create(base: &Path, interactive: bool) -> Config {
         let lang_now = cfg.app.language.clone();
         let provider = prompt(&lang_now, "cfg.prompt_provider");
         cfg.ai.provider = match provider.trim() {
-            "2" => "ollama".to_string(),
-            "3" => "template".to_string(),
+            "2" => "template".to_string(),
             _ => "openrouter".to_string(),
         };
         if cfg.ai.provider == "openrouter" {
