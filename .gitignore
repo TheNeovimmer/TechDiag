@@ -6,3 +6,5 @@ config.toml
 .env
 *.db
 models/
+# UI review captures (local only, may show the desktop)
+.impeccable/review/

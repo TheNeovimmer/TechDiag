@@ -1,0 +1,49 @@
+{
+  "name": "TechDiag GUI",
+  "mode": "operate",
+  "themes": {
+    "dark": {
+      "bg": "#0B1118",
+      "rail": "#0D1522",
+      "card": "#131D2B",
+      "border": "#2A3952",
+      "text": "#E8EEF6",
+      "muted": "#9AADC4",
+      "accent": "#3B82F6",
+      "accent_soft": "#162B4A"
+    },
+    "light": {
+      "bg": "#E8ECF2",
+      "rail": "#DFE6EF",
+      "card": "#FFFFFF",
+      "border": "#C4CFDD",
+      "text": "#16233A",
+      "muted": "#54667E",
+      "accent": "#2563EB",
+      "accent_soft": "#DBE7F5"
+    }
+  },
+  "severity": {
+    "critical": "#E53E2E",
+    "high": "#E87A1D",
+    "medium": "#D9A40F",
+    "low": "#3B82F6",
+    "info": "#7D8FA8"
+  },
+  "health": {
+    "good": "#3FB950",
+    "fair": "#D9A40F",
+    "poor": "#E53E2E"
+  },
+  "type": {
+    "family": "system sans (egui default)",
+    "heading": 22,
+    "section": 15,
+    "body": 14.5,
+    "caption": 11
+  },
+  "radii": {
+    "card": 12,
+    "control": 8
+  }
+}
