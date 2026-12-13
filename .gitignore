@@ -1,0 +1,8 @@
+/target
+# Runtime state created next to the executable (portable project folder)
+data/
+reports/
+config.toml
+.env
+*.db
+models/
